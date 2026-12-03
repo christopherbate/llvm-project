@@ -82,12 +82,14 @@ DebugConfig DebugConfig::createFromCLOptions() { return *clOptionsConfig; }
 
 class InstallDebugHandler::Impl {
 public:
-  Impl(MLIRContext &context, const DebugConfig &config) {
+  Impl(MLIRContext &context, const DebugConfig &config) : context(context) {
     if (config.getLogActionsTo().empty() &&
         config.getProfileActionsTo().empty() &&
         !config.isDebuggerActionHookEnabled()) {
-      if (tracing::DebugCounter::isActivated())
+      if (tracing::DebugCounter::isActivated()) {
         context.registerActionHandler(tracing::DebugCounter());
+        registeredHandler = true;
+      }
       return;
     }
     errs() << "ExecutionContext registered on the context";
@@ -135,9 +137,20 @@ public:
     }
     errs() << "\n";
     context.registerActionHandler(executionContext);
+    registeredHandler = true;
+  }
+
+  ~Impl() {
+    // Unregister before observers and output files are destroyed so the
+    // context never retains dangling observer pointers.
+    if (registeredHandler)
+      context.registerActionHandler(nullptr);
   }
 
 private:
+  MLIRContext &context;
+  bool registeredHandler = false;
+
   std::unique_ptr<ToolOutputFile> logActionsFile;
   tracing::ExecutionContext executionContext;
   std::unique_ptr<tracing::ActionLogger> actionLogger;

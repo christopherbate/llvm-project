@@ -8,7 +8,11 @@
 
 #include "mlir/Debug/ExecutionContext.h"
 #include "mlir/Debug/BreakpointManagers/TagBreakpointManager.h"
+#include "mlir/Debug/CLOptionsSetup.h"
+#include "mlir/IR/MLIRContext.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/Support/FileSystem.h"
 #include "gmock/gmock.h"
 
 using namespace mlir;
@@ -17,6 +21,7 @@ using namespace mlir::tracing;
 namespace {
 struct DebuggerAction : public ActionImpl<DebuggerAction> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(DebuggerAction)
+  using ActionImpl::ActionImpl;
   static constexpr StringLiteral tag = "debugger-action";
 };
 struct OtherAction : public ActionImpl<OtherAction> {
@@ -415,5 +420,26 @@ TEST(ExecutionContext, RerunStackWithNestedActions) {
   EXPECT_EQ(otherHits, 3);
   EXPECT_EQ(debuggerExecutions, 2);
   EXPECT_EQ(otherExecutions, 3);
+}
+
+TEST(ExecutionContext, InstallDebugHandlerUnregistersOnDestroy) {
+  MLIRContext ctx;
+  llvm::SmallString<128> tmpPath;
+  ASSERT_FALSE(llvm::sys::fs::createTemporaryFile("mlir-debug-test", "log",
+                                                  tmpPath));
+  llvm::scope_exit cleanup([&] { llvm::sys::fs::remove(tmpPath); });
+
+  {
+    DebugConfig cfg;
+    cfg.logActionsTo(tmpPath);
+    InstallDebugHandler guard(ctx, cfg);
+    ctx.executeAction<DebuggerAction>(noOp, {});
+  }
+
+  // Executing actions after InstallDebugHandler is destroyed must not invoke
+  // destroyed observers.
+  int ran = 0;
+  ctx.executeAction<DebuggerAction>([&] { ++ran; }, {});
+  EXPECT_EQ(ran, 1);
 }
 } // namespace
