@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Tools/mlir-reduce/MlirReduceMain.h"
+#include "mlir/Debug/CLOptionsSetup.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Reducer/Passes.h"
@@ -66,6 +67,7 @@ LogicalResult mlir::mlirReduceMain(int argc, char **argv,
   llvm::InitLLVM y(argc, argv);
 
   registerReducerPasses();
+  tracing::DebugConfig::registerCLOptions();
 
   PassPipelineCLParser parser("", "Reduction Passes to Run");
   llvm::cl::ParseCommandLineOptions(argc, argv,
@@ -73,6 +75,9 @@ LogicalResult mlir::mlirReduceMain(int argc, char **argv,
 
   if (allowUnregisteredDialects)
     context.allowUnregisteredDialects();
+
+  tracing::DebugConfig debugConfig = tracing::DebugConfig::createFromCLOptions();
+  tracing::InstallDebugHandler installDebugHandler(context, debugConfig);
 
   std::string errorMessage;
 
