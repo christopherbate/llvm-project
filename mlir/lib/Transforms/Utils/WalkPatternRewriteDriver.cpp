@@ -54,6 +54,8 @@ struct WalkAndApplyPatternsAction final
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(WalkAndApplyPatternsAction)
   using ActionImpl::ActionImpl;
   static constexpr StringLiteral tag = "walk-and-apply-patterns";
+  StringRef getKind() const override { return "iteration"; }
+  StringRef getDisplayName() const override { return "WalkAndApplyPatterns"; }
   void print(raw_ostream &os) const override { os << tag; }
 };
 

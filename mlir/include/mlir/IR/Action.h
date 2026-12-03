@@ -47,6 +47,17 @@ public:
   /// action. For example "pass-application" or "pattern-rewrite".
   virtual StringRef getTag() const = 0;
 
+  /// Return a coarse category for this action (e.g. "pass", "adaptor",
+  /// "pattern", "fold", "dce", "iteration", "conversion", or "custom").
+  virtual StringRef getKind() const { return "custom"; }
+
+  /// Return a human-readable display name for this action.
+  virtual StringRef getDisplayName() const { return getTag(); }
+
+  /// Print optional structured detail about this action (such as pass options
+  /// or pattern signatures) to `os`.
+  virtual void printDetail(raw_ostream &os) const {}
+
   virtual void print(raw_ostream &os) const {
     os << "Action \"" << getTag() << "\"";
   }

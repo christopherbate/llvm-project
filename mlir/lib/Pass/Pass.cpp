@@ -46,6 +46,20 @@ void PassExecutionAction::print(raw_ostream &os) const {
                       pass.getName(), getOp()->getName());
 }
 
+StringRef PassExecutionAction::getKind() const {
+  return isa<OpToOpPassAdaptor>(&pass) ? "adaptor" : "pass";
+}
+
+StringRef PassExecutionAction::getDisplayName() const { return pass.getName(); }
+
+void PassExecutionAction::printDetail(raw_ostream &os) const {
+  StringRef arg = pass.getArgument();
+  if (!arg.empty())
+    os << arg;
+  else
+    os << pass.getName();
+}
+
 Operation *PassExecutionAction::getOp() const {
   ArrayRef<IRUnit> irUnits = getContextIRUnits();
   return irUnits.empty() ? nullptr

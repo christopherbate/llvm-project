@@ -1,8 +1,12 @@
 add_mlir_unittest(MLIRDebugTests
+  ActionMetadataTest.cpp
   DebugCounterTest.cpp
   ExecutionContextTest.cpp
   FileLineColLocBreakpointManagerTest.cpp
 )
 
 mlir_target_link_libraries(MLIRDebugTests
-  PRIVATE MLIRDebug)
+  PRIVATE
+  MLIRDebug
+  MLIRPass
+  MLIRRewrite)

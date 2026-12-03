@@ -17,6 +17,7 @@
 #include "mlir/Rewrite/FrozenRewritePatternSet.h"
 
 #include "mlir/IR/Action.h"
+#include "llvm/ADT/STLExtras.h"
 
 namespace mlir {
 class PatternRewriter;
@@ -39,6 +40,28 @@ public:
   void print(raw_ostream &os) const override {
     os << "`" << tag << " pattern: " << pattern.getDebugName();
   }
+
+  StringRef getKind() const override { return "pattern"; }
+
+  StringRef getDisplayName() const override {
+    StringRef name = pattern.getDebugName();
+    return name.empty() ? StringRef("<anonymous>") : name;
+  }
+
+  void printDetail(raw_ostream &os) const override {
+    if (std::optional<OperationName> rootKind = pattern.getRootKind())
+      os << *rootKind;
+    else
+      os << "*";
+    ArrayRef<OperationName> genOps = pattern.getGeneratedOps();
+    if (!genOps.empty()) {
+      os << " -> (";
+      llvm::interleaveComma(genOps, os);
+      os << ")";
+    }
+  }
+
+  const Pattern &getPattern() const { return pattern; }
 
 private:
   const Pattern &pattern;

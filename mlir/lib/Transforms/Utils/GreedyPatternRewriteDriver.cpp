@@ -1211,6 +1211,13 @@ public:
       : tracing::ActionImpl<GreedyPatternRewriteIteration>(units),
         iteration(iteration) {}
   static constexpr StringLiteral tag = "GreedyPatternRewriteIteration";
+  StringRef getKind() const override { return "iteration"; }
+  StringRef getDisplayName() const override {
+    return "GreedyPatternRewriteIteration";
+  }
+  void printDetail(raw_ostream &os) const override {
+    os << "iteration " << iteration;
+  }
   void print(raw_ostream &os) const override {
     os << "GreedyPatternRewriteIteration(" << iteration << ")";
   }

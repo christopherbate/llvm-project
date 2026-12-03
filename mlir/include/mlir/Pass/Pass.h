@@ -516,6 +516,10 @@ public:
   /// Print a textual version of this action to `os`.
   void print(raw_ostream &os) const override;
 
+  StringRef getKind() const override;
+  StringRef getDisplayName() const override;
+  void printDetail(raw_ostream &os) const override;
+
   /// Get the pass that will be executed by this action. This is not a class of
   /// passes, or all instances of a pass kind, this is a single pass.
   const Pass &getPass() const { return pass; }

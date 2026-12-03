@@ -4212,6 +4212,8 @@ public:
   ApplyConversionAction(ArrayRef<IRUnit> irUnits) : Base(irUnits) {}
   static constexpr StringLiteral tag = "apply-conversion";
 
+  StringRef getKind() const override { return "conversion"; }
+  StringRef getDisplayName() const override { return "DialectConversion"; }
   void print(raw_ostream &os) const override { os << tag; }
 };
 } // namespace
