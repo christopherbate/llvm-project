@@ -810,6 +810,46 @@ GreedyPatternRewriteDriver::GreedyPatternRewriteDriver(
 #endif // MLIR_ENABLE_EXPENSIVE_PATTERN_API_CHECKS
 }
 
+namespace {
+class FoldOperationAction : public tracing::ActionImpl<FoldOperationAction> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldOperationAction)
+  FoldOperationAction(ArrayRef<IRUnit> units, OperationName opName)
+      : tracing::ActionImpl<FoldOperationAction>(units), opName(opName) {}
+  static constexpr StringLiteral tag = "fold-operation";
+  StringRef getKind() const override { return "fold"; }
+  StringRef getDisplayName() const override { return opName.getStringRef(); }
+  void printDetail(raw_ostream &os) const override {
+    os << "fold " << opName;
+  }
+  void print(raw_ostream &os) const override {
+    os << "`" << tag << "` on `" << opName << "`";
+  }
+
+private:
+  OperationName opName;
+};
+
+class EraseDeadOpAction : public tracing::ActionImpl<EraseDeadOpAction> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EraseDeadOpAction)
+  EraseDeadOpAction(ArrayRef<IRUnit> units, OperationName opName)
+      : tracing::ActionImpl<EraseDeadOpAction>(units), opName(opName) {}
+  static constexpr StringLiteral tag = "erase-dead-op";
+  StringRef getKind() const override { return "dce"; }
+  StringRef getDisplayName() const override { return opName.getStringRef(); }
+  void printDetail(raw_ostream &os) const override {
+    os << "erase trivially dead " << opName;
+  }
+  void print(raw_ostream &os) const override {
+    os << "`" << tag << "` on `" << opName << "`";
+  }
+
+private:
+  OperationName opName;
+};
+} // namespace
+
 bool GreedyPatternRewriteDriver::processWorklist() {
   // The cache is only maintained while this worklist pass runs. Between
   // passes, the IR changes without notifications, e.g. in region
@@ -864,11 +904,18 @@ bool GreedyPatternRewriteDriver::processWorklist() {
 
     // If the operation is trivially dead - remove it.
     if (deadnessListener.isOpTriviallyDead(op)) {
-      rewriter.eraseOp(op);
-      changed = true;
-
-      LLVM_DEBUG(logResultWithLine("success", "operation is trivially dead"));
-      continue;
+      bool erased = false;
+      op->getContext()->executeAction<EraseDeadOpAction>(
+          [&] {
+            rewriter.eraseOp(op);
+            changed = true;
+            erased = true;
+            LLVM_DEBUG(
+                logResultWithLine("success", "operation is trivially dead"));
+          },
+          {op}, op->getName());
+      if (erased)
+        continue;
     }
 
     // Try to fold this op. Do not fold constant ops. That would lead to an
@@ -876,78 +923,90 @@ bool GreedyPatternRewriteDriver::processWorklist() {
     // Attribute and then immediately be rematerialized as a constant op, which
     // is then put on the worklist.
     if (config.isFoldingEnabled() && !op->hasTrait<OpTrait::ConstantLike>()) {
-      SmallVector<OpFoldResult> foldResults;
-      if (succeeded(op->fold(foldResults))) {
-        LLVM_DEBUG(logResultWithLine("success", "operation was folded"));
+      bool folded = false;
+      op->getContext()->executeAction<FoldOperationAction>(
+          [&] {
+            SmallVector<OpFoldResult> foldResults;
+            if (succeeded(op->fold(foldResults))) {
+              LLVM_DEBUG(logResultWithLine("success", "operation was folded"));
 #ifndef NDEBUG
-        Operation *dumpRootOp = getDumpRootOp(op);
+              Operation *dumpRootOp = getDumpRootOp(op);
 #endif // NDEBUG
-        if (foldResults.empty()) {
-          // Folding modified the op without using the rewriter. Notify the
-          // cache listeners, which forward the modification to the driver.
-          deadnessListener.notifyOperationModified(op);
-          changed = true;
-          LLVM_DEBUG(logSuccessfulFolding(dumpRootOp));
+              if (foldResults.empty()) {
+                // Folding modified the op without using the rewriter. Notify
+                // the cache listeners, which forward the modification to the
+                // driver.
+                deadnessListener.notifyOperationModified(op);
+                changed = true;
+                folded = true;
+                LLVM_DEBUG(logSuccessfulFolding(dumpRootOp));
 #if MLIR_ENABLE_EXPENSIVE_PATTERN_API_CHECKS
-          expensiveChecks.notifyFoldingSuccess();
+                expensiveChecks.notifyFoldingSuccess();
 #endif // MLIR_ENABLE_EXPENSIVE_PATTERN_API_CHECKS
-          continue;
-        }
+                return;
+              }
 
-        // Op results can be replaced with `foldResults`.
-        assert(foldResults.size() == op->getNumResults() &&
-               "folder produced incorrect number of results");
-        OpBuilder::InsertionGuard g(rewriter);
-        rewriter.setInsertionPoint(op);
-        SmallVector<Value> replacements;
-        bool materializationSucceeded = true;
-        for (auto [ofr, resultType] :
-             llvm::zip_equal(foldResults, op->getResultTypes())) {
-          if (auto value = dyn_cast<Value>(ofr)) {
-            assert(value.getType() == resultType &&
-                   "folder produced value of incorrect type");
-            replacements.push_back(value);
-            continue;
-          }
-          // Materialize Attributes as SSA values.
-          Operation *constOp = op->getDialect()->materializeConstant(
-              rewriter, cast<Attribute>(ofr), resultType, op->getLoc());
+              // Op results can be replaced with `foldResults`.
+              assert(foldResults.size() == op->getNumResults() &&
+                     "folder produced incorrect number of results");
+              OpBuilder::InsertionGuard g(rewriter);
+              rewriter.setInsertionPoint(op);
+              SmallVector<Value> replacements;
+              bool materializationSucceeded = true;
+              for (auto [ofr, resultType] :
+                   llvm::zip_equal(foldResults, op->getResultTypes())) {
+                if (auto value = dyn_cast<Value>(ofr)) {
+                  assert(value.getType() == resultType &&
+                         "folder produced value of incorrect type");
+                  replacements.push_back(value);
+                  continue;
+                }
+                // Materialize Attributes as SSA values.
+                Operation *constOp = op->getDialect()->materializeConstant(
+                    rewriter, cast<Attribute>(ofr), resultType, op->getLoc());
 
-          if (!constOp) {
-            // If materialization fails, cleanup any operations generated for
-            // the previous results.
-            llvm::SmallDenseSet<Operation *> replacementOps;
-            for (Value replacement : replacements) {
-              assert(replacement.use_empty() &&
-                     "folder reused existing op for one result but constant "
-                     "materialization failed for another result");
-              replacementOps.insert(replacement.getDefiningOp());
-            }
-            for (Operation *op : replacementOps) {
-              rewriter.eraseOp(op);
-            }
+                if (!constOp) {
+                  // If materialization fails, cleanup any operations generated
+                  // for the previous results.
+                  llvm::SmallDenseSet<Operation *> replacementOps;
+                  for (Value replacement : replacements) {
+                    assert(replacement.use_empty() &&
+                           "folder reused existing op for one result but "
+                           "constant materialization failed for another "
+                           "result");
+                    replacementOps.insert(replacement.getDefiningOp());
+                  }
+                  for (Operation *op : replacementOps) {
+                    rewriter.eraseOp(op);
+                  }
 
-            materializationSucceeded = false;
-            break;
-          }
+                  materializationSucceeded = false;
+                  break;
+                }
 
-          assert(constOp->hasTrait<OpTrait::ConstantLike>() &&
-                 "materializeConstant produced op that is not a ConstantLike");
-          assert(constOp->getResultTypes()[0] == resultType &&
-                 "materializeConstant produced incorrect result type");
-          replacements.push_back(constOp->getResult(0));
-        }
+                assert(constOp->hasTrait<OpTrait::ConstantLike>() &&
+                       "materializeConstant produced op that is not a "
+                       "ConstantLike");
+                assert(constOp->getResultTypes()[0] == resultType &&
+                       "materializeConstant produced incorrect result type");
+                replacements.push_back(constOp->getResult(0));
+              }
 
-        if (materializationSucceeded) {
-          rewriter.replaceOp(op, replacements);
-          changed = true;
-          LLVM_DEBUG(logSuccessfulFolding(dumpRootOp));
+              if (materializationSucceeded) {
+                rewriter.replaceOp(op, replacements);
+                changed = true;
+                folded = true;
+                LLVM_DEBUG(logSuccessfulFolding(dumpRootOp));
 #if MLIR_ENABLE_EXPENSIVE_PATTERN_API_CHECKS
-          expensiveChecks.notifyFoldingSuccess();
+                expensiveChecks.notifyFoldingSuccess();
 #endif // MLIR_ENABLE_EXPENSIVE_PATTERN_API_CHECKS
-          continue;
-        }
-      }
+                return;
+              }
+            }
+          },
+          {op}, op->getName());
+      if (folded)
+        continue;
     }
 
     // Try to match one of the patterns. The rewriter is automatically
