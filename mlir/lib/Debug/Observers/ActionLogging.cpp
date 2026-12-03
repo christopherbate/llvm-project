@@ -32,13 +32,21 @@ bool ActionLogger::shouldLog(const ActionActiveStack *action) {
 
 void ActionLogger::beforeExecute(const ActionActiveStack *action,
                                  Breakpoint *breakpoint, bool willExecute) {
-  if (!shouldLog(action))
+  bool log = shouldLog(action);
+  uint64_t tid = llvm::get_threadid();
+  if (willExecute) {
+    // Cache the filter decision before execution because the action may erase
+    // IRUnits referenced by `action->getAction().getContextIRUnits()`.
+    std::lock_guard<std::mutex> guard(logStackMutex);
+    loggedStacks[tid].push_back(log);
+  }
+  if (!log)
     return;
   SmallVector<char> name;
   llvm::get_thread_name(name);
   if (name.empty()) {
     llvm::raw_svector_ostream os(name);
-    os << llvm::get_threadid();
+    os << tid;
   }
   os << "[thread " << name << "] ";
   if (willExecute)
@@ -63,13 +71,24 @@ void ActionLogger::beforeExecute(const ActionActiveStack *action,
 }
 
 void ActionLogger::afterExecute(const ActionActiveStack *action) {
-  if (!shouldLog(action))
+  uint64_t tid = llvm::get_threadid();
+  bool log = false;
+  {
+    std::lock_guard<std::mutex> guard(logStackMutex);
+    auto it = loggedStacks.find(tid);
+    if (it != loggedStacks.end() && !it->second.empty()) {
+      log = it->second.pop_back_val();
+    } else {
+      log = shouldLog(action);
+    }
+  }
+  if (!log)
     return;
   SmallVector<char> name;
   llvm::get_thread_name(name);
   if (name.empty()) {
     llvm::raw_svector_ostream os(name);
-    os << llvm::get_threadid();
+    os << tid;
   }
   os << "[thread " << name << "] completed `" << action->getAction().getTag()
      << "`\n";

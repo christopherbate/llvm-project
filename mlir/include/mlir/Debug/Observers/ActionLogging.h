@@ -12,8 +12,11 @@
 #include "mlir/Debug/BreakpointManager.h"
 #include "mlir/Debug/ExecutionContext.h"
 #include "mlir/IR/Action.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
+#include <cstdint>
+#include <mutex>
 
 namespace mlir {
 namespace tracing {
@@ -45,6 +48,8 @@ private:
   bool printBreakpoints;
   bool printIRUnits;
   std::vector<const BreakpointManager *> breakpointManagers;
+  std::mutex logStackMutex;
+  llvm::DenseMap<uint64_t, llvm::SmallVector<bool, 8>> loggedStacks;
 };
 
 } // namespace tracing

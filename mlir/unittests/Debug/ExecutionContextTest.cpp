@@ -7,8 +7,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Debug/ExecutionContext.h"
+#include "mlir/Debug/BreakpointManagers/FileLineColLocBreakpointManager.h"
 #include "mlir/Debug/BreakpointManagers/TagBreakpointManager.h"
 #include "mlir/Debug/CLOptionsSetup.h"
+#include "mlir/Debug/Observers/ActionLogging.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -441,5 +446,32 @@ TEST(ExecutionContext, InstallDebugHandlerUnregistersOnDestroy) {
   int ran = 0;
   ctx.executeAction<DebuggerAction>([&] { ++ran; }, {});
   EXPECT_EQ(ran, 1);
+}
+
+TEST(ExecutionContext, ActionLoggerHandlesErasedOpWithLocFilter) {
+  MLIRContext ctx;
+  ctx.allowUnregisteredDialects();
+  OpBuilder builder(&ctx);
+  OwningOpRef<ModuleOp> module = ModuleOp::create(builder.getUnknownLoc());
+  builder.setInsertionPointToEnd(module->getBody());
+  Location loc = FileLineColLoc::get(&ctx, "test.mlir", 10, 4);
+  OperationState st(loc, "test.ephemeral");
+  Operation *op = builder.create(st);
+
+  std::string output;
+  llvm::raw_string_ostream os(output);
+  ActionLogger logger(os);
+  FileLineColLocBreakpointManager locMgr;
+  locMgr.addBreakpoint("test.mlir", 10, 4);
+  logger.addBreakpointManager(&locMgr);
+
+  ExecutionContext execCtx;
+  execCtx.registerObserver(&logger);
+  ctx.registerActionHandler(execCtx);
+
+  ctx.executeAction<DebuggerAction>([&] { op->erase(); }, {op});
+  os.flush();
+  EXPECT_NE(output.find("begins"), std::string::npos);
+  EXPECT_NE(output.find("completed"), std::string::npos);
 }
 } // namespace
