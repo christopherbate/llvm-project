@@ -15,6 +15,7 @@
 
 #include "mlir/Tools/mlir-reduce/MlirReduceMain.h"
 #include "mlir/Debug/CLOptionsSetup.h"
+#include "mlir/Debug/Observers/IRHistoryRecorder.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Reducer/Passes.h"
@@ -78,6 +79,12 @@ LogicalResult mlir::mlirReduceMain(int argc, char **argv,
 
   tracing::DebugConfig debugConfig = tracing::DebugConfig::createFromCLOptions();
   tracing::InstallDebugHandler installDebugHandler(context, debugConfig);
+  tracing::IRHistoryRecorder *irHistoryRecorder =
+      installDebugHandler.getIRHistoryRecorder();
+  if (irHistoryRecorder) {
+    irHistoryRecorder->setToolName("mlir-reduce");
+    irHistoryRecorder->setInputName(inputFilename);
+  }
 
   std::string errorMessage;
 
@@ -112,8 +119,16 @@ LogicalResult mlir::mlirReduceMain(int argc, char **argv,
       return failure();
 
     OwningOpRef<Operation *> op = opRef.get()->clone();
+    if (irHistoryRecorder) {
+      irHistoryRecorder->resetScopeState();
+      std::string pipelineStr;
+      llvm::raw_string_ostream pipelineOS(pipelineStr);
+      pm.printAsTextualPipeline(pipelineOS);
+      irHistoryRecorder->setPlannedPipeline(pipelineStr);
+    }
 
-    if (failed(pm.run(op.get())))
+    LogicalResult runResult = pm.run(op.get());
+    if (failed(runResult))
       return failure();
     op.get()->print(output->os());
     output->keep();
@@ -121,10 +136,15 @@ LogicalResult mlir::mlirReduceMain(int argc, char **argv,
   };
 
   auto &splitInputFileDelimiter = splitInputFile.getValue();
+  LogicalResult status = success();
   if (!splitInputFileDelimiter.empty())
-    return splitAndProcessBuffer(std::move(input), chunkFn, output->os(),
-                                 splitInputFileDelimiter,
-                                 splitInputFileDelimiter);
+    status = splitAndProcessBuffer(std::move(input), chunkFn, output->os(),
+                                   splitInputFileDelimiter,
+                                   splitInputFileDelimiter);
+  else
+    status = chunkFn(std::move(input), output->os());
 
-  return chunkFn(std::move(input), output->os());
+  if (irHistoryRecorder)
+    irHistoryRecorder->finalize(succeeded(status));
+  return status;
 }

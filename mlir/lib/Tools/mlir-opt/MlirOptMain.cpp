@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
+#include "mlir/Debug/Observers/IRHistoryRecorder.h"
 #include "mlir/Bytecode/BytecodeImplementation.h"
 #include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Debug/CLOptionsSetup.h"
@@ -512,7 +513,8 @@ static LogicalResult doVerifyRoundTrip(Operation *op,
 static LogicalResult
 performActions(raw_ostream &os,
                const std::shared_ptr<llvm::SourceMgr> &sourceMgr,
-               MLIRContext *context, const MlirOptMainConfig &config) {
+               MLIRContext *context, const MlirOptMainConfig &config,
+               tracing::IRHistoryRecorder *irHistoryRecorder = nullptr) {
   DefaultTimingManager tm;
   applyDefaultTimingManagerCLOptions(tm);
   TimingScope timing = tm.getRootScope();
@@ -610,8 +612,22 @@ performActions(raw_ostream &os,
   if (failed(config.setupPassPipeline(pm)))
     return failure();
 
+  if (irHistoryRecorder) {
+    if (const llvm::MemoryBuffer *mainBuf =
+            sourceMgr->getMemoryBuffer(sourceMgr->getMainFileID()))
+      irHistoryRecorder->setInputName(mainBuf->getBufferIdentifier());
+    std::string pipelineStr;
+    llvm::raw_string_ostream pipelineOS(pipelineStr);
+    pm.printAsTextualPipeline(pipelineOS);
+    irHistoryRecorder->setPlannedPipeline(pipelineStr);
+  }
+
   // Run the pipeline.
-  if (failed(pm.run(*op)))
+  LogicalResult runResult = pm.run(*op);
+  if (irHistoryRecorder &&
+      !config.getDebugConfig().getIRHistoryConfig().externalRecorder)
+    irHistoryRecorder->finalize(succeeded(runResult));
+  if (failed(runResult))
     return failure();
 
   // Generate reproducers if requested
@@ -717,6 +733,8 @@ processBuffer(raw_ostream &os, std::unique_ptr<MemoryBuffer> ownedBuffer,
 
   tracing::InstallDebugHandler installDebugHandler(context,
                                                    config.getDebugConfig());
+  tracing::IRHistoryRecorder *irHistoryRecorder =
+      installDebugHandler.getIRHistoryRecorder();
 
   // If we are in verify diagnostics mode then we have a lot of work to do,
   // otherwise just perform the actions without worrying about it.
@@ -725,13 +743,13 @@ processBuffer(raw_ostream &os, std::unique_ptr<MemoryBuffer> ownedBuffer,
     DiagnosticFilter diagnosticFilter(&context,
                                       config.getDiagnosticVerbosityLevel(),
                                       config.shouldShowNotes());
-    return performActions(os, sourceMgr, &context, config);
+    return performActions(os, sourceMgr, &context, config, irHistoryRecorder);
   }
 
   // Do any processing requested by command line flags.  We don't care whether
   // these actions succeed or fail, we only care what diagnostics they produce
   // and whether they match our expectations.
-  (void)performActions(os, sourceMgr, &context, config);
+  (void)performActions(os, sourceMgr, &context, config, irHistoryRecorder);
 
   return success();
 }
@@ -821,10 +839,39 @@ LogicalResult mlir::MlirOptMain(llvm::raw_ostream &outputStream,
   // created which would intercept the diagnostics and verify them.
   SourceMgrDiagnosticVerifierHandler sourceMgrHandler(
       sourceMgr, &threadPoolCtx, config.verifyDiagnosticsLevel());
+  // When IR history recording is enabled via outputPath, open the log file once
+  // across all `--split-input-file` chunks so chunks append cleanly into a
+  // single stream rather than truncating earlier chunks.
+  std::unique_ptr<ToolOutputFile> sharedIRHistoryFile;
+  std::unique_ptr<tracing::IRHistoryRecorder> sharedIRHistoryRecorder;
+  MlirOptMainConfig effectiveConfig = config;
+  const tracing::IRHistoryConfig &irHistoryCfg =
+      config.getDebugConfig().getIRHistoryConfig();
+  if (!irHistoryCfg.outputPath.empty() && !irHistoryCfg.externalRecorder) {
+    std::string errorMessage;
+    sharedIRHistoryFile =
+        openOutputFile(irHistoryCfg.outputPath, &errorMessage);
+    if (!sharedIRHistoryFile) {
+      emitError(UnknownLoc::get(&threadPoolCtx),
+                "Opening file for --record-ir-history-to failed: ")
+          << errorMessage << "\n";
+      return failure();
+    }
+    sharedIRHistoryFile->keep();
+    sharedIRHistoryRecorder = std::make_unique<tracing::IRHistoryRecorder>(
+        sharedIRHistoryFile->os(), irHistoryCfg);
+    tracing::DebugConfig sharedDebugCfg = config.getDebugConfig();
+    sharedDebugCfg.getIRHistoryConfig().externalRecorder =
+        sharedIRHistoryRecorder.get();
+    effectiveConfig.setDebugConfig(sharedDebugCfg);
+  }
+
   auto chunkFn = [&](std::unique_ptr<MemoryBuffer> chunkBuffer,
                      llvm::MemoryBufferRef sourceBuffer, raw_ostream &os) {
+    if (sharedIRHistoryRecorder)
+      sharedIRHistoryRecorder->resetScopeState();
     return processBuffer(
-        os, std::move(chunkBuffer), sourceBuffer, config, registry,
+        os, std::move(chunkBuffer), sourceBuffer, effectiveConfig, registry,
         config.shouldVerifyDiagnostics() ? &sourceMgrHandler : nullptr,
         threadPool);
   };
@@ -835,6 +882,8 @@ LogicalResult mlir::MlirOptMain(llvm::raw_ostream &outputStream,
       config.outputSplitMarker());
   if (config.shouldVerifyDiagnostics() && failed(sourceMgrHandler.verify()))
     status = failure();
+  if (sharedIRHistoryRecorder)
+    sharedIRHistoryRecorder->finalize(succeeded(status));
   return status;
 }
 

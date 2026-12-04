@@ -10,6 +10,7 @@
 #define MLIR_DEBUG_CLOPTIONSSETUP_H
 
 #include "mlir/Debug/BreakpointManagers/FileLineColLocBreakpointManager.h"
+#include "mlir/Debug/IRHistoryConfig.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <memory>
@@ -53,6 +54,26 @@ public:
   /// Get the filename to use for profiling actions.
   StringRef getProfileActionsTo() const { return profileActionsToFlag; }
 
+  /// Set the filename to use for recording IR history event logs, or "-" for
+  /// stdout.
+  DebugConfig &recordIRHistoryTo(StringRef filename) {
+    irHistoryConfig.outputPath = filename.str();
+    return *this;
+  }
+
+  /// Get the filename to use for recording IR history event logs.
+  StringRef getRecordIRHistoryTo() const { return irHistoryConfig.outputPath; }
+
+  /// Configure the IR history recorder options.
+  DebugConfig &setIRHistoryConfig(IRHistoryConfig config) {
+    irHistoryConfig = std::move(config);
+    return *this;
+  }
+
+  /// Get the IR history recorder configuration.
+  const IRHistoryConfig &getIRHistoryConfig() const { return irHistoryConfig; }
+  IRHistoryConfig &getIRHistoryConfig() { return irHistoryConfig; }
+
   /// Set a location breakpoint manager to filter out action logging based on
   /// the attached IR location in the Action context. Ownership stays with the
   /// caller.
@@ -76,6 +97,9 @@ protected:
   /// Profile action execution to the given file (or "-" for stdout)
   std::string profileActionsToFlag;
 
+  /// Configuration for recording IR history event logs.
+  IRHistoryConfig irHistoryConfig;
+
   /// Location Breakpoints to filter the action logging.
   std::vector<tracing::BreakpointManager *> logActionLocationFilter;
 };
@@ -86,6 +110,10 @@ class InstallDebugHandler {
 public:
   InstallDebugHandler(MLIRContext &context, const DebugConfig &config);
   ~InstallDebugHandler();
+
+  /// Return the active IR history recorder if IR history recording is enabled,
+  /// or nullptr otherwise.
+  IRHistoryRecorder *getIRHistoryRecorder() const;
 
 private:
   class Impl;
