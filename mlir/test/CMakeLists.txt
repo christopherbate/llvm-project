@@ -132,6 +132,7 @@ set(MLIR_TEST_DEPENDS
   mlir-capi-transform-test
   mlir-capi-transform-interpreter-test
   mlir-capi-translation-test
+  mlir-cinema
   mlir-linalg-ods-yaml-gen
   mlir-lsp-server
   mlir-opt
