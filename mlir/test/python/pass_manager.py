@@ -317,6 +317,69 @@ def testPrintIrBeforeAndAfterAll():
         pm.run(module)
 
 
+# CHECK-LABEL: TEST: testPrintIrStableSSANames
+@run
+def testPrintIrStableSSANames():
+    with Context() as ctx:
+        module = ModuleOp.parse(
+            """
+          module {
+            func.func @main(%arg0: i32) -> i32 {
+              %0 = arith.addi %arg0, %arg0 : i32
+              %1 = arith.muli %arg0, %arg0 : i32
+              return %1 : i32
+            }
+          }
+        """
+        )
+        pm = PassManager.parse("builtin.module(canonicalize)")
+        ctx.enable_multithreading(False)
+        pm.enable_ir_printing(
+            print_before_all=True, print_after_all=True, print_stable_ssa_names=True
+        )
+        # CHECK: // -----// IR Dump Before CanonicalizerPass: canonicalize{{.*}} //----- //
+        # CHECK:     %0 = arith.addi %arg0, %arg0 : i32
+        # CHECK:     %1 = arith.muli %arg0, %arg0 : i32
+        # CHECK:     return %1 : i32
+        # CHECK: // -----// IR Dump After CanonicalizerPass: canonicalize{{.*}} //----- //
+        # CHECK-NOT: %0 =
+        # CHECK:     %1 = arith.muli %arg0, %arg0 : i32
+        # CHECK:     return %1 : i32
+        pm.run(module)
+
+
+# CHECK-LABEL: TEST: testPrintIrStableSSANamesResetPerRun
+@run
+def testPrintIrStableSSANamesResetPerRun():
+    with Context() as ctx:
+        module = ModuleOp.parse(
+            """
+          module {
+            func.func @main(%arg0: i32) -> i32 {
+              %0 = arith.addi %arg0, %arg0 : i32
+              %1 = arith.muli %arg0, %arg0 : i32
+              return %1 : i32
+            }
+          }
+        """
+        )
+        pm = PassManager.parse("builtin.module(func.func(canonicalize))")
+        ctx.enable_multithreading(False)
+        pm.enable_ir_printing(
+            print_before_all=True, print_after_all=False, print_stable_ssa_names=True
+        )
+        # CHECK: // -----// IR Dump Before CanonicalizerPass: canonicalize{{.*}} //----- //
+        # CHECK:     %0 = arith.addi %arg0, %arg0 : i32
+        # CHECK:     %1 = arith.muli %arg0, %arg0 : i32
+        pm.run(module)
+        # The names restart when the pass manager runs again.
+        # CHECK: // -----// IR Dump Before CanonicalizerPass: canonicalize{{.*}} //----- //
+        # CHECK-NEXT: func.func @main(%arg0: i32) -> i32 {
+        # CHECK-NEXT:   %0 = arith.muli %arg0, %arg0 : i32
+        # CHECK-NEXT:   return %0 : i32
+        pm.run(module)
+
+
 # CHECK-LABEL: TEST: testPrintIrLargeLimitElements
 @run
 def testPrintIrLargeLimitElements():

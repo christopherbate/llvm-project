@@ -45,13 +45,11 @@ MlirLogicalResult mlirPassManagerRunOnOp(MlirPassManager passManager,
   return wrap(unwrap(passManager)->run(unwrap(op)));
 }
 
-void mlirPassManagerEnableIRPrinting(MlirPassManager passManager,
-                                     bool printBeforeAll, bool printAfterAll,
-                                     bool printModuleScope,
-                                     bool printAfterOnlyOnChange,
-                                     bool printAfterOnlyOnFailure,
-                                     MlirOpPrintingFlags flags,
-                                     MlirStringRef treePrintingPath) {
+void mlirPassManagerEnableIRPrinting(
+    MlirPassManager passManager, bool printBeforeAll, bool printAfterAll,
+    bool printModuleScope, bool printAfterOnlyOnChange,
+    bool printAfterOnlyOnFailure, MlirOpPrintingFlags flags,
+    MlirStringRef treePrintingPath, bool printStableSSANames) {
   auto shouldPrintBeforePass = [printBeforeAll](Pass *, Operation *) {
     return printBeforeAll;
   };
@@ -63,13 +61,13 @@ void mlirPassManagerEnableIRPrinting(MlirPassManager passManager,
         ->enableIRPrinting(shouldPrintBeforePass, shouldPrintAfterPass,
                            printModuleScope, printAfterOnlyOnChange,
                            printAfterOnlyOnFailure, /*out=*/llvm::errs(),
-                           *unwrap(flags));
+                           *unwrap(flags), printStableSSANames);
 
   unwrap(passManager)
-      ->enableIRPrintingToFileTree(shouldPrintBeforePass, shouldPrintAfterPass,
-                                   printModuleScope, printAfterOnlyOnChange,
-                                   printAfterOnlyOnFailure,
-                                   unwrap(treePrintingPath), *unwrap(flags));
+      ->enableIRPrintingToFileTree(
+          shouldPrintBeforePass, shouldPrintAfterPass, printModuleScope,
+          printAfterOnlyOnChange, printAfterOnlyOnFailure,
+          unwrap(treePrintingPath), *unwrap(flags), printStableSSANames);
 }
 
 void mlirPassManagerEnableVerifier(MlirPassManager passManager, bool enable) {

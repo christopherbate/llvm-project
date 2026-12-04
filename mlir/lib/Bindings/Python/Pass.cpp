@@ -108,7 +108,8 @@ void populatePassManagerSubmodule(nb::module_ &m) {
              bool printAfterFailure, std::optional<int64_t> largeElementsLimit,
              std::optional<int64_t> largeResourceLimit, bool enableDebugInfo,
              bool printGenericOpForm,
-             std::optional<std::string> optionalTreePrintingPath) {
+             std::optional<std::string> optionalTreePrintingPath,
+             bool printStableSSANames) {
             MlirOpPrintingFlags flags = mlirOpPrintingFlagsCreate();
             if (largeElementsLimit) {
               mlirOpPrintingFlagsElideLargeElementsAttrs(flags,
@@ -131,7 +132,8 @@ void populatePassManagerSubmodule(nb::module_ &m) {
                 passManager.get(), printBeforeAll, printAfterAll,
                 printModuleScope, printAfterChange, printAfterFailure, flags,
                 mlirStringRefCreate(treePrintingPath.data(),
-                                    treePrintingPath.size()));
+                                    treePrintingPath.size()),
+                printStableSSANames);
             mlirOpPrintingFlagsDestroy(flags);
           },
           "print_before_all"_a = false, "print_after_all"_a = true,
@@ -141,6 +143,7 @@ void populatePassManagerSubmodule(nb::module_ &m) {
           "large_resource_limit"_a = nb::none(), "enable_debug_info"_a = false,
           "print_generic_op_form"_a = false,
           "tree_printing_dir_path"_a = nb::none(),
+          "print_stable_ssa_names"_a = false,
           "Enable IR printing, default as mlir-print-ir-after-all.")
       .def(
           "enable_verifier",

@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "PassDetail.h"
+#include "mlir/IR/AsmState.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/FileUtilities.h"
@@ -27,8 +28,9 @@ namespace {
 
 class IRPrinterInstrumentation : public PassInstrumentation {
 public:
-  IRPrinterInstrumentation(std::unique_ptr<PassManager::IRPrinterConfig> config)
-      : config(std::move(config)) {}
+  IRPrinterInstrumentation(OpPassManager &passManager,
+                           std::unique_ptr<PassManager::IRPrinterConfig> config)
+      : config(std::move(config)), passManager(passManager) {}
 
 private:
   /// Instrumentation hooks.
@@ -43,21 +45,41 @@ private:
   /// being operated on in a pass. This field is only used when the
   /// configuration asked for change detection.
   DenseMap<Pass *, OperationFingerPrint> beforePassFingerPrints;
+
+  /// The names shared by every print when the configuration asked for stable
+  /// SSA names. The pass instrumentor serializes the hooks of this
+  /// instrumentation, so prints of operations processed in parallel do not
+  /// race on the names.
+  AsmState::PersistentNameMap persistentNames;
+
+  /// The pass manager this instrumentation is attached to. Its first pass
+  /// runs once per run of the pass manager, so the persistent names are
+  /// cleared when it starts.
+  OpPassManager &passManager;
 };
 } // namespace
 
 static void printIR(Operation *op, bool printModuleScope, raw_ostream &out,
-                    OpPrintingFlags flags) {
+                    OpPrintingFlags flags,
+                    AsmState::PersistentNameMap *persistentNames) {
+  auto print = [&](Operation *printOp, const OpPrintingFlags &printFlags) {
+    if (!persistentNames)
+      return printOp->print(out, printFlags);
+    AsmState state(printOp, printFlags, /*locationMap=*/nullptr,
+                   /*map=*/nullptr, persistentNames);
+    printOp->print(out, state);
+  };
+
   // Check to see if we are not printing at module scope.
   if (!printModuleScope)
-    return op->print(out, op->getBlock() ? flags.useLocalScope() : flags);
+    return print(op, op->getBlock() ? flags.useLocalScope() : flags);
 
   // Otherwise, we are printing at module scope.
   // Find the top-level operation.
   auto *topLevelOp = op;
   while (auto *parentOp = topLevelOp->getParentOp())
     topLevelOp = parentOp;
-  topLevelOp->print(out, flags);
+  print(topLevelOp, flags);
 }
 
 static void printIRHeader(raw_ostream &out, StringRef title, Pass *pass,
@@ -79,6 +101,9 @@ static void printIRHeader(raw_ostream &out, StringRef title, Pass *pass,
 
 /// Instrumentation hooks.
 void IRPrinterInstrumentation::runBeforePass(Pass *pass, Operation *op) {
+  if (!passManager.empty() && pass == &*passManager.begin())
+    persistentNames.clear();
+
   if (isa<OpToOpPassAdaptor>(pass))
     return;
   // If the config asked to detect changes, record the current fingerprint.
@@ -88,7 +113,8 @@ void IRPrinterInstrumentation::runBeforePass(Pass *pass, Operation *op) {
   config->printBeforeIfEnabled(pass, op, [&](raw_ostream &out) {
     printIRHeader(out, "Before", pass, op, config->shouldPrintAtModuleScope());
     printIR(op, config->shouldPrintAtModuleScope(), out,
-            config->getOpPrintingFlags());
+            config->getOpPrintingFlags(),
+            config->shouldPrintStableSSANames() ? &persistentNames : nullptr);
     out << "\n\n";
   });
 }
@@ -118,7 +144,8 @@ void IRPrinterInstrumentation::runAfterPass(Pass *pass, Operation *op) {
   config->printAfterIfEnabled(pass, op, [&](raw_ostream &out) {
     printIRHeader(out, "After", pass, op, config->shouldPrintAtModuleScope());
     printIR(op, config->shouldPrintAtModuleScope(), out,
-            config->getOpPrintingFlags());
+            config->getOpPrintingFlags(),
+            config->shouldPrintStableSSANames() ? &persistentNames : nullptr);
     out << "\n\n";
   });
 }
@@ -133,7 +160,8 @@ void IRPrinterInstrumentation::runAfterPassFailed(Pass *pass, Operation *op) {
     printIRHeader(out, "After", pass, op, config->shouldPrintAtModuleScope(),
                   /*failed=*/true);
     printIR(op, config->shouldPrintAtModuleScope(), out,
-            config->getOpPrintingFlags());
+            config->getOpPrintingFlags(),
+            config->shouldPrintStableSSANames() ? &persistentNames : nullptr);
     out << "\n\n";
   });
 }
@@ -146,11 +174,13 @@ void IRPrinterInstrumentation::runAfterPassFailed(Pass *pass, Operation *op) {
 PassManager::IRPrinterConfig::IRPrinterConfig(bool printModuleScope,
                                               bool printAfterOnlyOnChange,
                                               bool printAfterOnlyOnFailure,
-                                              OpPrintingFlags opPrintingFlags)
+                                              OpPrintingFlags opPrintingFlags,
+                                              bool printStableSSANames)
     : printModuleScope(printModuleScope),
       printAfterOnlyOnChange(printAfterOnlyOnChange),
       printAfterOnlyOnFailure(printAfterOnlyOnFailure),
-      opPrintingFlags(opPrintingFlags) {}
+      opPrintingFlags(opPrintingFlags),
+      printStableSSANames(printStableSSANames) {}
 PassManager::IRPrinterConfig::~IRPrinterConfig() = default;
 
 /// A hook that may be overridden by a derived config that checks if the IR
@@ -183,9 +213,10 @@ struct BasicIRPrinterConfig : public PassManager::IRPrinterConfig {
       std::function<bool(Pass *, Operation *)> shouldPrintAfterPass,
       bool printModuleScope, bool printAfterOnlyOnChange,
       bool printAfterOnlyOnFailure, OpPrintingFlags opPrintingFlags,
-      raw_ostream &out)
+      raw_ostream &out, bool printStableSSANames)
       : IRPrinterConfig(printModuleScope, printAfterOnlyOnChange,
-                        printAfterOnlyOnFailure, opPrintingFlags),
+                        printAfterOnlyOnFailure, opPrintingFlags,
+                        printStableSSANames),
         shouldPrintBeforePass(std::move(shouldPrintBeforePass)),
         shouldPrintAfterPass(std::move(shouldPrintAfterPass)), out(out) {
     assert((this->shouldPrintBeforePass || this->shouldPrintAfterPass) &&
@@ -307,9 +338,10 @@ struct FileTreeIRPrinterConfig : public PassManager::IRPrinterConfig {
       std::function<bool(Pass *, Operation *)> shouldPrintAfterPass,
       bool printModuleScope, bool printAfterOnlyOnChange,
       bool printAfterOnlyOnFailure, OpPrintingFlags opPrintingFlags,
-      llvm::StringRef treeDir)
+      llvm::StringRef treeDir, bool printStableSSANames)
       : IRPrinterConfig(printModuleScope, printAfterOnlyOnChange,
-                        printAfterOnlyOnFailure, opPrintingFlags),
+                        printAfterOnlyOnFailure, opPrintingFlags,
+                        printStableSSANames),
         shouldPrintBeforePass(std::move(shouldPrintBeforePass)),
         shouldPrintAfterPass(std::move(shouldPrintAfterPass)),
         treeDir(treeDir) {
@@ -363,7 +395,7 @@ void PassManager::enableIRPrinting(std::unique_ptr<IRPrinterConfig> config) {
     llvm::report_fatal_error("IR printing can't be setup on a pass-manager "
                              "without disabling multi-threading first.");
   addInstrumentation(
-      std::make_unique<IRPrinterInstrumentation>(std::move(config)));
+      std::make_unique<IRPrinterInstrumentation>(*this, std::move(config)));
 }
 
 /// Add an instrumentation to print the IR before and after pass execution.
@@ -372,11 +404,11 @@ void PassManager::enableIRPrinting(
     std::function<bool(Pass *, Operation *)> shouldPrintAfterPass,
     bool printModuleScope, bool printAfterOnlyOnChange,
     bool printAfterOnlyOnFailure, raw_ostream &out,
-    OpPrintingFlags opPrintingFlags) {
+    OpPrintingFlags opPrintingFlags, bool printStableSSANames) {
   enableIRPrinting(std::make_unique<BasicIRPrinterConfig>(
       std::move(shouldPrintBeforePass), std::move(shouldPrintAfterPass),
       printModuleScope, printAfterOnlyOnChange, printAfterOnlyOnFailure,
-      opPrintingFlags, out));
+      opPrintingFlags, out, printStableSSANames));
 }
 
 /// Add an instrumentation to print the IR before and after pass execution.
@@ -385,9 +417,9 @@ void PassManager::enableIRPrintingToFileTree(
     std::function<bool(Pass *, Operation *)> shouldPrintAfterPass,
     bool printModuleScope, bool printAfterOnlyOnChange,
     bool printAfterOnlyOnFailure, StringRef printTreeDir,
-    OpPrintingFlags opPrintingFlags) {
+    OpPrintingFlags opPrintingFlags, bool printStableSSANames) {
   enableIRPrinting(std::make_unique<FileTreeIRPrinterConfig>(
       std::move(shouldPrintBeforePass), std::move(shouldPrintAfterPass),
       printModuleScope, printAfterOnlyOnChange, printAfterOnlyOnFailure,
-      opPrintingFlags, printTreeDir));
+      opPrintingFlags, printTreeDir, printStableSSANames));
 }

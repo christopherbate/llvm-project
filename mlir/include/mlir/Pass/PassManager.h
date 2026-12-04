@@ -307,10 +307,13 @@ public:
     ///       above.
     /// * 'opPrintingFlags' sets up the printing flags to use when printing the
     ///   IR.
+    /// * 'printStableSSANames' preserves SSA value and block names across
+    ///   successive IR dumps so surviving values do not renumber after edits.
     explicit IRPrinterConfig(
         bool printModuleScope = false, bool printAfterOnlyOnChange = false,
         bool printAfterOnlyOnFailure = false,
-        OpPrintingFlags opPrintingFlags = OpPrintingFlags());
+        OpPrintingFlags opPrintingFlags = OpPrintingFlags(),
+        bool printStableSSANames = false);
     virtual ~IRPrinterConfig();
 
     /// A hook that may be overridden by a derived config that checks if the IR
@@ -343,6 +346,10 @@ public:
     /// Returns the printing flags to be used to print the IR.
     OpPrintingFlags getOpPrintingFlags() const { return opPrintingFlags; }
 
+    /// Returns true if SSA value and block names should remain stable across
+    /// IR dumps.
+    bool shouldPrintStableSSANames() const { return printStableSSANames; }
+
   private:
     /// A flag that indicates if the IR should be printed at module scope.
     bool printModuleScope;
@@ -357,6 +364,10 @@ public:
 
     /// Flags to control printing behavior.
     OpPrintingFlags opPrintingFlags;
+
+    /// A flag that indicates that SSA value and block names should persist
+    /// across successive IR prints.
+    bool printStableSSANames;
   };
 
   /// Add an instrumentation to print the IR before and after pass execution,
@@ -380,6 +391,8 @@ public:
   /// * 'out' corresponds to the stream to output the printed IR to.
   /// * 'opPrintingFlags' sets up the printing flags to use when printing the
   ///   IR.
+  /// * 'printStableSSANames' preserves SSA value and block names across
+  ///   successive IR dumps.
   void enableIRPrinting(
       std::function<bool(Pass *, Operation *)> shouldPrintBeforePass =
           [](Pass *, Operation *) { return true; },
@@ -387,7 +400,8 @@ public:
           [](Pass *, Operation *) { return true; },
       bool printModuleScope = true, bool printAfterOnlyOnChange = true,
       bool printAfterOnlyOnFailure = false, raw_ostream &out = llvm::errs(),
-      OpPrintingFlags opPrintingFlags = OpPrintingFlags());
+      OpPrintingFlags opPrintingFlags = OpPrintingFlags(),
+      bool printStableSSANames = false);
 
   /// Similar to `enableIRPrinting` above, except that instead of printing
   /// the IR to a single output stream, the instrumentation will print the
@@ -415,7 +429,8 @@ public:
   /// The subdirectories are given names that reflect the parent operation name
   /// and symbol name (if present). The output MLIR files are prefixed using an
   /// atomic counter to indicate the order the passes were printed in and to
-  /// prevent any potential name collisions.
+  /// prevent any potential name collisions. When `printStableSSANames` is true,
+  /// surviving SSA value and block names persist across dumped files.
   void enableIRPrintingToFileTree(
       std::function<bool(Pass *, Operation *)> shouldPrintBeforePass =
           [](Pass *, Operation *) { return true; },
@@ -424,7 +439,8 @@ public:
       bool printModuleScope = true, bool printAfterOnlyOnChange = true,
       bool printAfterOnlyOnFailure = false,
       llvm::StringRef printTreeDir = ".pass_manager_output",
-      OpPrintingFlags opPrintingFlags = OpPrintingFlags());
+      OpPrintingFlags opPrintingFlags = OpPrintingFlags(),
+      bool printStableSSANames = false);
 
   //===--------------------------------------------------------------------===//
   // Pass Timing

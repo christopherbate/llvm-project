@@ -30,6 +30,7 @@ class Operation;
 
 namespace detail {
 class AsmStateImpl;
+class PersistentNameMapImpl;
 } // namespace detail
 
 //===----------------------------------------------------------------------===//
@@ -546,14 +547,80 @@ public:
   /// and column in the output stream.
   using LocationMap = DenseMap<Operation *, std::pair<unsigned, unsigned>>;
 
+  /// Names cached across prints of IR that changes between the prints. Each
+  /// print constructs a new `AsmState` with the same `PersistentNameMap`, and
+  /// values, blocks, and result-less operations (when printing value users)
+  /// that were printed before keep their names. This keeps the output of
+  /// successive prints comparable: erasing or inserting an operation does not
+  /// renumber the values that follow it.
+  ///
+  /// Names are kept per naming scope: the printed operation and each
+  /// operation nested in it that is isolated from above. A name is unique
+  /// within its scope and distinct from the names of the enclosing scopes, so
+  /// every print parses back to the same IR. With `printUniqueSSAIDs`, the
+  /// whole print is a single naming scope.
+  ///
+  /// A value or block printed for the first time takes a name not cached in
+  /// its scope or in the scopes enclosing it. Numeric IDs, `arg<N>` names, and
+  /// `^bb<N>` names come from counters that only increase, so the first print
+  /// can differ from a print without this map, and IDs grow as values are
+  /// created. With `printUniqueSSAIDs`, the fresh IDs of a scope also follow
+  /// the IDs of the scopes printed with it; scopes printed separately can
+  /// still take the same fresh name, and when they are printed together, the
+  /// later one in the IR takes a new name. A textual name, such as one from a
+  /// `NameLoc` or from `OpAsmOpInterface`, is kept only while the name
+  /// requested for the value is unchanged.
+  ///
+  /// Names track printed values, not object identity: an operation created at
+  /// the address of an erased operation of the same kind can take the name of
+  /// the erased operation's results, and values and blocks moved into another
+  /// operation keep their names. The map only compares the IR pointers it
+  /// stores and never dereferences them. Printing a scope drops the names of
+  /// the IR erased from it and of its nested scopes that it no longer
+  /// contains; printing one scope keeps the names of its sibling scopes. Call
+  /// `clear()` before printing IR unrelated to the IR printed so far, such as
+  /// IR from another run of a pass pipeline or from a different
+  /// `MLIRContext`.
+  ///
+  /// A print that falls back to the generic form because the IR failed to
+  /// verify gives every value a unique name, and drops no cached names. A value
+  /// whose cached name another scope takes in that print keeps its new name in
+  /// later prints.
+  class PersistentNameMap {
+  public:
+    PersistentNameMap();
+    ~PersistentNameMap();
+    PersistentNameMap(PersistentNameMap &&) noexcept;
+    PersistentNameMap &operator=(PersistentNameMap &&) noexcept;
+    PersistentNameMap(const PersistentNameMap &) = delete;
+    PersistentNameMap &operator=(const PersistentNameMap &) = delete;
+
+    /// Drop all cached names.
+    void clear();
+
+    /// Return true if no names are cached.
+    bool empty() const;
+
+  private:
+    friend class detail::AsmStateImpl;
+
+    /// Return the internal storage of the map.
+    detail::PersistentNameMapImpl &getImpl();
+
+    std::unique_ptr<detail::PersistentNameMapImpl> impl;
+  };
+
   /// Initialize the asm state at the level of the given operation. A location
   /// map may optionally be provided to be populated when printing. `map` is an
   /// optional fallback resource map, which when provided will attach resource
-  /// printers for the fallback resources within the map.
+  /// printers for the fallback resources within the map. `persistentNames` is
+  /// an optional cache of names shared with earlier prints, see
+  /// `PersistentNameMap`.
   AsmState(Operation *op,
            const OpPrintingFlags &printerFlags = OpPrintingFlags(),
            LocationMap *locationMap = nullptr,
-           FallbackAsmResourceMap *map = nullptr);
+           FallbackAsmResourceMap *map = nullptr,
+           PersistentNameMap *persistentNames = nullptr);
   AsmState(MLIRContext *ctx,
            const OpPrintingFlags &printerFlags = OpPrintingFlags(),
            LocationMap *locationMap = nullptr,

@@ -49,6 +49,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include <type_traits>
 
+#include <deque>
 #include <optional>
 #include <tuple>
 
@@ -1415,6 +1416,8 @@ void AliasState::printAliases(AsmPrinter::Impl &p, NewLineCounter &newLine,
 //===----------------------------------------------------------------------===//
 
 namespace {
+class PersistentNameAssigner;
+
 /// Info about block printing: a number which is its position in the visitation
 /// order, and a name that is used to print reference to it, e.g. ^bb42.
 struct BlockInfo {
@@ -1428,7 +1431,10 @@ public:
   /// A sentinel value used for values with names set.
   enum : unsigned { NameSentinel = ~0U };
 
-  SSANameState(Operation *op, const OpPrintingFlags &printerFlags);
+  /// Number the values and blocks of `op`. If `recordRequestedNames` is true,
+  /// also record the name each named value asked for before uniquing.
+  SSANameState(Operation *op, const OpPrintingFlags &printerFlags,
+               bool recordRequestedNames);
   SSANameState() = default;
 
   /// Print the SSA identifier for the given value to 'stream'. If
@@ -1452,6 +1458,8 @@ public:
   void shadowRegionArgs(Region &region, ValueRange namesToUse);
 
 private:
+  friend class PersistentNameAssigner;
+
   /// Number the SSA values within the given IR unit.
   void numberValuesInRegion(Region &region);
   void numberValuesInBlock(Block &block);
@@ -1505,11 +1513,17 @@ private:
   /// These are the printing flags.  They control, eg., whether to print in
   /// generic form.
   OpPrintingFlags printerFlags;
+
+  /// The name each named value asked for before uniquing, recorded only if
+  /// `recordRequestedNames` is true.
+  bool recordRequestedNames = false;
+  DenseMap<Value, StringRef> requestedNames;
 };
 } // namespace
 
-SSANameState::SSANameState(Operation *op, const OpPrintingFlags &printerFlags)
-    : printerFlags(printerFlags) {
+SSANameState::SSANameState(Operation *op, const OpPrintingFlags &printerFlags,
+                           bool recordRequestedNames)
+    : printerFlags(printerFlags), recordRequestedNames(recordRequestedNames) {
   llvm::SaveAndRestore valueIDSaver(nextValueID);
   llvm::SaveAndRestore argumentIDSaver(nextArgumentID);
   llvm::SaveAndRestore conflictIDSaver(nextConflictID);
@@ -1867,6 +1881,8 @@ void SSANameState::setValueName(Value value, StringRef name) {
   }
 
   valueIDs[value] = NameSentinel;
+  if (recordRequestedNames)
+    requestedNames[value] = name.copy(usedNameAllocator);
   valueNames[value] = uniqueValueName(name);
 }
 
@@ -1895,6 +1911,759 @@ StringRef SSANameState::uniqueValueName(StringRef name) {
 
   usedNames.insert(name, char());
   return name;
+}
+
+//===----------------------------------------------------------------------===//
+// PersistentNameMap
+//===----------------------------------------------------------------------===//
+
+namespace mlir {
+namespace detail {
+class PersistentNameMapImpl {
+public:
+  /// The names cached for one naming scope: an operation that is isolated from
+  /// above, or an operation that was printed as the root of a print.
+  struct ScopeNames {
+    /// A cached numeric ID. `opName` is the opaque name of the operation that
+    /// defined the value (null for a block argument), or of the result-less
+    /// operation that the ID names. An entry is only reused for IR with the
+    /// same operation name.
+    struct CachedID {
+      const void *opName;
+      unsigned id;
+    };
+
+    /// A cached textual name. `requested` is the name `SSANameState` was asked
+    /// to use before uniquing, or empty for a default `arg<N>` name. An entry
+    /// is only reused while the value still asks for the same name, so that
+    /// names derived from the IR, such as `%c0_i32`, stay accurate.
+    struct CachedText {
+      const void *opName;
+      std::string name;
+      std::string requested;
+    };
+
+    /// The name of the scope operation. The cached names are ignored when a
+    /// different kind of operation is found at the same address.
+    std::optional<OperationName> scopeOpName;
+    DenseMap<Value, CachedID> valueIDs;
+    /// The textual names of a value. A value has more than one only after a
+    /// print in the generic form, which requests other names than the custom
+    /// form.
+    DenseMap<Value, SmallVector<CachedText, 1>> valueNames;
+    DenseMap<Operation *, CachedID> operationIDs;
+    /// The IDs of the blocks named `^bb<ID>`, and the next fresh ID of each
+    /// region. Regions with a single block are not cached.
+    DenseMap<Block *, unsigned> blockIDs;
+    DenseMap<Region *, unsigned> nextBlockIDs;
+    /// The naming scopes nested in this one, as of the last print of this
+    /// scope.
+    DenseSet<Operation *> childScopes;
+    /// The next fresh numeric ID and `arg<N>` index. These only increase, so a
+    /// fresh name never repeats one assigned earlier in this scope.
+    unsigned nextValueID = 0;
+    unsigned nextArgumentID = 0;
+  };
+
+  /// Erase the cached names of `scopeOp` and of the scopes nested in it,
+  /// except for the scopes in `keep`.
+  void eraseScope(Operation *scopeOp, const DenseSet<Operation *> &keep) {
+    SmallVector<Operation *> worklist{scopeOp};
+    while (!worklist.empty()) {
+      Operation *op = worklist.pop_back_val();
+      if (keep.contains(op))
+        continue;
+      auto it = scopes.find(op);
+      if (it == scopes.end())
+        continue;
+      llvm::append_range(worklist, it->second.childScopes);
+      scopes.erase(it);
+    }
+  }
+
+  /// The cached names of each naming scope. The IR pointers used as keys are
+  /// only compared and never dereferenced, so entries of erased IR are safe to
+  /// keep until they are pruned.
+  DenseMap<Operation *, ScopeNames> scopes;
+};
+} // namespace detail
+} // namespace mlir
+
+AsmState::PersistentNameMap::PersistentNameMap()
+    : impl(std::make_unique<detail::PersistentNameMapImpl>()) {}
+AsmState::PersistentNameMap::~PersistentNameMap() = default;
+AsmState::PersistentNameMap::PersistentNameMap(PersistentNameMap &&) noexcept =
+    default;
+AsmState::PersistentNameMap &
+AsmState::PersistentNameMap::operator=(PersistentNameMap &&) noexcept = default;
+void AsmState::PersistentNameMap::clear() {
+  if (impl)
+    impl->scopes.clear();
+}
+bool AsmState::PersistentNameMap::empty() const {
+  return !impl || impl->scopes.empty();
+}
+detail::PersistentNameMapImpl &AsmState::PersistentNameMap::getImpl() {
+  if (!impl)
+    impl = std::make_unique<detail::PersistentNameMapImpl>();
+  return *impl;
+}
+
+namespace {
+/// Replaces the names that an `SSANameState` assigned with the names cached in
+/// a `PersistentNameMap`, then records the result back into the map.
+///
+/// The printed IR is split into naming scopes: the printed operation, and each
+/// operation nested in it that is isolated from above. The parser rejects a
+/// name that is already visible from an enclosing region, even across an
+/// isolated region, so the names of a scope are unique within the scope and
+/// distinct from the names of the scopes enclosing it. With unique SSA IDs,
+/// all scopes of the print share one set of names.
+///
+/// The scopes are assigned outermost first. In each scope, values, result-less
+/// operations, and blocks that have a usable cached name keep it, the first in
+/// IR order winning a contested name. The rest take fresh names: numeric IDs,
+/// default `arg<N>` names, and `^bb<N>` names come from counters that only
+/// increase, and other textual names keep the name `SSANameState` chose, or
+/// unique the requested name if that is taken. Fresh names also avoid the
+/// cached names of the scopes assigned later, so that an enclosing scope does
+/// not take the names of the scopes nested in it, the cached names of the
+/// scopes enclosing the printed operation, and the names of the values erased
+/// from the scope.
+///
+/// A scope without cached names takes over the cached names of a scope that
+/// was nested in the same enclosing scope, is gone, and held values or blocks
+/// of the scope, as when a pass replaces a function and moves its body.
+class PersistentNameAssigner {
+public:
+  PersistentNameAssigner(SSANameState &state,
+                         detail::PersistentNameMapImpl &cache, bool keepNames)
+      : state(state), cache(cache), keepNames(keepNames),
+        uniqueIDs(state.printerFlags.shouldPrintUniqueSSAIDs()) {}
+
+  /// Assign persistent names to the IR printed from `topLevelOp`.
+  void run(Operation *topLevelOp);
+
+private:
+  using ScopeNames = detail::PersistentNameMapImpl::ScopeNames;
+
+  /// The names claimed by one scope, or by every scope with unique SSA IDs.
+  struct Claims {
+    DenseSet<unsigned> ids;
+    DenseSet<StringRef> names;
+  };
+
+  /// A value, or a result-less operation when printing value users, that
+  /// `SSANameState` numbered. Exactly one of `value` and `op` is set.
+  struct Item {
+    explicit Item(Value value) : value(value) {}
+    explicit Item(Operation *op) : op(op) {}
+
+    Value value;
+    Operation *op = nullptr;
+    /// The usable cached name, if any, then the assigned name.
+    std::optional<unsigned> cachedID;
+    StringRef cachedName;
+    /// True if the item kept its cached name.
+    bool reused = false;
+  };
+
+  /// The part of the print that belongs to one naming scope.
+  struct ScopeWork {
+    ScopeWork(Operation *scopeOp, ScopeWork *parent)
+        : scopeOp(scopeOp), parent(parent) {}
+
+    Operation *scopeOp;
+    /// The enclosing scope in this print, or null for the printed operation.
+    ScopeWork *parent;
+    /// The cached names of the scope, if any, and the operation they are
+    /// cached for: `scopeOp`, or the scope they are taken over from.
+    const ScopeNames *cached = nullptr;
+    Operation *cachedScopeOp = nullptr;
+    /// The items of the scope in IR order.
+    SmallVector<Item> items;
+    /// The regions of the scope, including regions of nested operations that
+    /// are not isolated from above.
+    SmallVector<Region *> regions;
+    /// The naming scopes nested directly in this one.
+    SmallVector<Operation *> childScopes;
+    Claims ownClaims;
+    Claims *claims = &ownClaims;
+    /// The names to cache for the scope, and the nested scopes that the cache
+    /// recorded before this print.
+    ScopeNames updated;
+    SmallVector<Operation *> oldChildScopes;
+  };
+
+  /// Add the values of `op` that `SSANameState` numbered to `work`.
+  void addOperation(ScopeWork &work, Operation &op) const;
+
+  /// Add the values and blocks of the regions of `work.scopeOp`, and of the
+  /// regions nested in them that belong to the same scope, to `work`.
+  void collect(ScopeWork &work) const;
+
+  /// Return the cached names of `work`, or of the scope `work` takes them
+  /// over from, if any.
+  std::pair<Operation *, const ScopeNames *>
+  findCachedScope(const ScopeWork &work);
+
+  /// Find the cached names of `work` and the usable cached name of each item.
+  void findCachedNames(ScopeWork &work);
+
+  /// Return the name the value asked for, or an empty string for a default
+  /// entry block argument name.
+  StringRef getRequestedName(Value value) const;
+
+  /// Return the cached name of `value` in `names` for the name it asks for.
+  const ScopeNames::CachedText *findCachedText(const ScopeNames &names,
+                                               Value value) const;
+
+  /// Collect the cached names and counters of the scopes enclosing
+  /// `topLevelOp`.
+  void collectEnclosingNames(Operation *topLevelOp);
+
+  /// Return true if `id` or `name` is claimed by `work` or an enclosing scope.
+  bool isClaimed(const ScopeWork &work, unsigned id) const;
+  bool isClaimed(const ScopeWork &work, StringRef name) const;
+
+  /// Assign the names of the values, result-less operations, and blocks of
+  /// `work`, and fill in `work.updated`.
+  void assign(ScopeWork &work);
+  void assignBlocks(ScopeWork &work, Region &region);
+
+  /// Record the assigned names in the cache.
+  void recordNames(Operation *topLevelOp);
+
+  SSANameState &state;
+  detail::PersistentNameMapImpl &cache;
+  /// If true, the cached names are kept, and only the names that this print
+  /// assigned differently are recorded.
+  bool keepNames;
+  bool uniqueIDs;
+
+  /// The scopes of the print, enclosing scopes before nested ones.
+  std::deque<ScopeWork> works;
+  /// The scope operations of the print, and the scopes whose cached names a
+  /// scope of the print took over.
+  DenseSet<Operation *> printedScopes;
+  DenseSet<Operation *> takenOverScopes;
+  /// The cached names of the scopes that enclose the printed operation, and
+  /// their largest counters.
+  Claims enclosingClaims;
+  unsigned enclosingNextValueID = 0;
+  unsigned enclosingNextArgumentID = 0;
+  /// The number of usable cached IDs and names of the scopes not assigned yet.
+  DenseMap<unsigned, unsigned> pendingIDs;
+  DenseMap<StringRef, unsigned> pendingNames;
+  /// The next suffix to try for each conflicting textual name.
+  DenseMap<StringRef, unsigned> nextSuffix;
+  SmallString<32> nameBuffer;
+};
+} // namespace
+
+/// Return true if `name` has the form of the default name `SSANameState` gives
+/// to an entry block argument, i.e. `arg` followed by a number.
+static bool isDefaultArgumentName(Value value, StringRef name) {
+  auto arg = dyn_cast<BlockArgument>(value);
+  if (!arg || !arg.getOwner()->isEntryBlock() || !name.consume_front("arg"))
+    return false;
+  return !name.empty() && llvm::all_of(name, llvm::isDigit);
+}
+
+/// Return the ID of a block name of the form `^bb<ID>`, if it has that form.
+static std::optional<unsigned> getDefaultBlockID(StringRef name) {
+  unsigned id;
+  if (!name.consume_front("^bb") || name.empty() ||
+      !llvm::all_of(name, llvm::isDigit) || name.getAsInteger(10, id))
+    return std::nullopt;
+  return id;
+}
+
+static const void *getDefiningOpName(Value value) {
+  if (Operation *def = value.getDefiningOp())
+    return def->getName().getAsOpaquePointer();
+  return nullptr;
+}
+
+/// Return the closest operation enclosing `op`, starting with `op`, that is
+/// isolated from above or has no parent.
+static Operation *getEnclosingScope(Operation *op) {
+  while (!op->hasTrait<OpTrait::IsIsolatedFromAbove>()) {
+    Operation *parent = op->getParentOp();
+    if (!parent)
+      break;
+    op = parent;
+  }
+  return op;
+}
+
+void PersistentNameAssigner::addOperation(ScopeWork &work,
+                                          Operation &op) const {
+  if (op.getNumResults() == 0) {
+    if (state.operationIDs.contains(&op))
+      work.items.emplace_back(&op);
+    return;
+  }
+  // Only the first result of each result group is numbered.
+  for (OpResult result : op.getResults())
+    if (state.valueIDs.contains(result))
+      work.items.emplace_back(result);
+}
+
+void PersistentNameAssigner::collect(ScopeWork &work) const {
+  // Visit the regions breadth-first, as `SSANameState` numbers the values of a
+  // region before the values of the regions nested in it.
+  for (Region &region : work.scopeOp->getRegions())
+    work.regions.push_back(&region);
+  for (size_t i = 0; i < work.regions.size(); ++i) {
+    for (Block &block : *work.regions[i]) {
+      for (BlockArgument arg : block.getArguments())
+        if (state.valueIDs.contains(arg))
+          work.items.emplace_back(arg);
+      for (Operation &op : block) {
+        addOperation(work, op);
+        if (op.getNumRegions() == 0)
+          continue;
+        if (op.hasTrait<OpTrait::IsIsolatedFromAbove>()) {
+          work.childScopes.push_back(&op);
+          continue;
+        }
+        for (Region &nested : op.getRegions())
+          work.regions.push_back(&nested);
+      }
+    }
+  }
+}
+
+StringRef PersistentNameAssigner::getRequestedName(Value value) const {
+  StringRef requested = state.requestedNames.lookup(value);
+  return isDefaultArgumentName(value, requested) ? StringRef() : requested;
+}
+
+const PersistentNameAssigner::ScopeNames::CachedText *
+PersistentNameAssigner::findCachedText(const ScopeNames &names,
+                                       Value value) const {
+  auto it = names.valueNames.find(value);
+  if (it == names.valueNames.end())
+    return nullptr;
+  const void *opName = getDefiningOpName(value);
+  StringRef requested = getRequestedName(value);
+  for (const ScopeNames::CachedText &text : it->second)
+    if (text.opName == opName && text.requested == requested)
+      return &text;
+  return nullptr;
+}
+
+std::pair<Operation *, const PersistentNameAssigner::ScopeNames *>
+PersistentNameAssigner::findCachedScope(const ScopeWork &work) {
+  auto it = cache.scopes.find(work.scopeOp);
+  if (it != cache.scopes.end() &&
+      it->second.scopeOpName == work.scopeOp->getName())
+    return {work.scopeOp, &it->second};
+  if (!work.parent || !work.parent->cached)
+    return {nullptr, nullptr};
+
+  // Take over the cached names of a scope that the enclosing scope held, that
+  // is not printed anymore, and that held IR of this scope.
+  auto holdsIR = [&](const ScopeNames &names) {
+    for (const Item &item : work.items) {
+      if (item.op ? names.operationIDs.contains(item.op)
+                  : names.valueIDs.contains(item.value) ||
+                        names.valueNames.contains(item.value))
+        return true;
+    }
+    for (Region *region : work.regions)
+      for (Block &block : *region)
+        if (names.blockIDs.contains(&block))
+          return true;
+    return false;
+  };
+  for (Operation *oldScope : work.parent->cached->childScopes) {
+    if (printedScopes.contains(oldScope) || takenOverScopes.contains(oldScope))
+      continue;
+    auto oldIt = cache.scopes.find(oldScope);
+    if (oldIt == cache.scopes.end() || !holdsIR(oldIt->second))
+      continue;
+    takenOverScopes.insert(oldScope);
+    return {oldScope, &oldIt->second};
+  }
+  return {nullptr, nullptr};
+}
+
+void PersistentNameAssigner::findCachedNames(ScopeWork &work) {
+  std::tie(work.cachedScopeOp, work.cached) = findCachedScope(work);
+  if (!work.cached)
+    return;
+  const ScopeNames &cached = *work.cached;
+
+  for (Item &item : work.items) {
+    if (Operation *op = item.op) {
+      auto idIt = cached.operationIDs.find(op);
+      if (idIt != cached.operationIDs.end() &&
+          idIt->second.opName == op->getName().getAsOpaquePointer())
+        item.cachedID = idIt->second.id;
+    } else if (state.valueIDs.lookup(item.value) !=
+               SSANameState::NameSentinel) {
+      auto idIt = cached.valueIDs.find(item.value);
+      if (idIt != cached.valueIDs.end() &&
+          idIt->second.opName == getDefiningOpName(item.value))
+        item.cachedID = idIt->second.id;
+    } else if (const ScopeNames::CachedText *text =
+                   findCachedText(cached, item.value)) {
+      item.cachedName = text->name;
+    }
+    if (item.cachedID)
+      ++pendingIDs[*item.cachedID];
+    else if (!item.cachedName.empty())
+      ++pendingNames[item.cachedName];
+  }
+}
+
+bool PersistentNameAssigner::isClaimed(const ScopeWork &work,
+                                       unsigned id) const {
+  for (const ScopeWork *scope = &work; scope; scope = scope->parent)
+    if (scope->claims->ids.contains(id))
+      return true;
+  return enclosingClaims.ids.contains(id);
+}
+
+bool PersistentNameAssigner::isClaimed(const ScopeWork &work,
+                                       StringRef name) const {
+  for (const ScopeWork *scope = &work; scope; scope = scope->parent)
+    if (scope->claims->names.contains(name))
+      return true;
+  return enclosingClaims.names.contains(name);
+}
+
+void PersistentNameAssigner::collectEnclosingNames(Operation *topLevelOp) {
+  // The names of a scope enclosing the printed operation are visible in it
+  // when that scope is printed.
+  for (Operation *parent = topLevelOp->getParentOp(); parent;
+       parent = parent->getParentOp()) {
+    parent = getEnclosingScope(parent);
+    auto it = cache.scopes.find(parent);
+    if (it == cache.scopes.end() || it->second.scopeOpName != parent->getName())
+      continue;
+    const ScopeNames &cached = it->second;
+    for (const auto &entry : cached.valueIDs)
+      enclosingClaims.ids.insert(entry.second.id);
+    for (const auto &entry : cached.operationIDs)
+      enclosingClaims.ids.insert(entry.second.id);
+    for (const auto &entry : cached.valueNames)
+      for (const ScopeNames::CachedText &text : entry.second)
+        enclosingClaims.names.insert(text.name);
+    enclosingNextValueID = std::max(enclosingNextValueID, cached.nextValueID);
+    enclosingNextArgumentID =
+        std::max(enclosingNextArgumentID, cached.nextArgumentID);
+  }
+}
+
+void PersistentNameAssigner::run(Operation *topLevelOp) {
+  // Split the print into scopes. `std::deque` keeps the parent pointers valid
+  // while scopes are appended.
+  works.emplace_back(topLevelOp, /*parent=*/nullptr);
+  // The ID of a result-less printed operation is never printed, so only its
+  // results need names.
+  if (topLevelOp->getNumResults() != 0)
+    addOperation(works.front(), *topLevelOp);
+  for (size_t i = 0; i < works.size(); ++i) {
+    ScopeWork &work = works[i];
+    printedScopes.insert(work.scopeOp);
+    collect(work);
+    for (Operation *child : work.childScopes)
+      works.emplace_back(child, &work);
+  }
+  if (uniqueIDs)
+    for (ScopeWork &work : works)
+      work.claims = &works.front().ownClaims;
+
+  collectEnclosingNames(topLevelOp);
+  for (ScopeWork &work : works)
+    findCachedNames(work);
+  for (ScopeWork &work : works)
+    assign(work);
+
+  // With unique SSA IDs, the print is a single naming scope, so the fresh IDs
+  // of each scope continue after every ID of the print.
+  if (uniqueIDs) {
+    unsigned nextValueID = 0, nextArgumentID = 0;
+    for (ScopeWork &work : works) {
+      nextValueID = std::max(nextValueID, work.updated.nextValueID);
+      nextArgumentID = std::max(nextArgumentID, work.updated.nextArgumentID);
+    }
+    for (ScopeWork &work : works) {
+      work.updated.nextValueID = nextValueID;
+      work.updated.nextArgumentID = nextArgumentID;
+    }
+  }
+  recordNames(topLevelOp);
+}
+
+void PersistentNameAssigner::assign(ScopeWork &work) {
+  const ScopeNames *cached = work.cached;
+  ScopeNames &updated = work.updated;
+  updated.scopeOpName = work.scopeOp->getName();
+  if (cached) {
+    updated.nextValueID = cached->nextValueID;
+    updated.nextArgumentID = cached->nextArgumentID;
+    llvm::append_range(work.oldChildScopes, cached->childScopes);
+  }
+  // With unique SSA IDs, a print of a nested operation shares its names with
+  // the enclosing scopes once they are printed.
+  if (uniqueIDs) {
+    updated.nextValueID = std::max(updated.nextValueID, enclosingNextValueID);
+    updated.nextArgumentID =
+        std::max(updated.nextArgumentID, enclosingNextArgumentID);
+  }
+
+  // Reuse the cached names that are not claimed yet. Their pending counts are
+  // released first, so that the fresh names below only avoid the cached names
+  // of other scopes.
+  SmallVector<Item *> freshItems;
+  for (Item &item : work.items) {
+    if (item.cachedID) {
+      --pendingIDs[*item.cachedID];
+      if (!isClaimed(work, *item.cachedID)) {
+        work.claims->ids.insert(*item.cachedID);
+        item.reused = true;
+        continue;
+      }
+      item.cachedID.reset();
+    } else if (!item.cachedName.empty()) {
+      --pendingNames[item.cachedName];
+      if (!isClaimed(work, item.cachedName)) {
+        item.cachedName = item.cachedName.copy(state.usedNameAllocator);
+        work.claims->names.insert(item.cachedName);
+        item.reused = true;
+        continue;
+      }
+      item.cachedName = StringRef();
+    }
+    freshItems.push_back(&item);
+  }
+
+  // A fresh textual name also avoids the cached names of the values erased
+  // since the last print, so that a new value does not look like an erased
+  // one.
+  DenseSet<StringRef> cachedNames;
+  if (cached)
+    for (const auto &entry : cached->valueNames)
+      for (const ScopeNames::CachedText &text : entry.second)
+        cachedNames.insert(text.name);
+  auto isTaken = [&](unsigned id) {
+    return isClaimed(work, id) || pendingIDs.lookup(id);
+  };
+  auto isNameTaken = [&](StringRef name) {
+    return isClaimed(work, name) || pendingNames.lookup(name) ||
+           cachedNames.contains(name);
+  };
+  for (Item *item : freshItems) {
+    if (item->op ||
+        state.valueIDs.lookup(item->value) != SSANameState::NameSentinel) {
+      while (isTaken(updated.nextValueID))
+        ++updated.nextValueID;
+      item->cachedID = updated.nextValueID++;
+      work.claims->ids.insert(*item->cachedID);
+      continue;
+    }
+
+    StringRef name = state.valueNames.lookup(item->value);
+    if (getRequestedName(item->value).empty()) {
+      do {
+        nameBuffer = "arg";
+        nameBuffer += llvm::utostr(updated.nextArgumentID++);
+      } while (isNameTaken(nameBuffer));
+      name = nameBuffer.str().copy(state.usedNameAllocator);
+    } else if (isNameTaken(name)) {
+      // Unique the requested name, rather than the name `SSANameState` made
+      // unique among the names it assigned.
+      SmallString<16> sanitizeBuffer;
+      name = sanitizeIdentifier(getRequestedName(item->value), sanitizeBuffer)
+                 .copy(state.usedNameAllocator);
+      if (isNameTaken(name)) {
+        unsigned &suffix = nextSuffix[name];
+        do {
+          nameBuffer = name;
+          nameBuffer += "_";
+          nameBuffer += llvm::utostr(suffix++);
+        } while (isNameTaken(nameBuffer));
+        name = nameBuffer.str().copy(state.usedNameAllocator);
+      }
+    }
+    item->cachedName = name;
+    work.claims->names.insert(name);
+  }
+
+  // Apply the names and record them. When the cached names are kept, only the
+  // names that differ from the cached ones are recorded.
+  for (Item &item : work.items) {
+    bool record = !keepNames || !item.reused;
+    if (Operation *op = item.op) {
+      state.operationIDs[op] = *item.cachedID;
+      if (record)
+        updated.operationIDs.try_emplace(
+            op, ScopeNames::CachedID{op->getName().getAsOpaquePointer(),
+                                     *item.cachedID});
+    } else if (item.cachedID) {
+      state.valueIDs[item.value] = *item.cachedID;
+      if (record)
+        updated.valueIDs.try_emplace(
+            item.value, ScopeNames::CachedID{getDefiningOpName(item.value),
+                                             *item.cachedID});
+    } else {
+      state.valueNames[item.value] = item.cachedName;
+      if (record)
+        updated.valueNames[item.value].push_back(ScopeNames::CachedText{
+            getDefiningOpName(item.value), item.cachedName.str(),
+            getRequestedName(item.value).str()});
+    }
+  }
+
+  for (Region *region : work.regions)
+    assignBlocks(work, *region);
+}
+
+void PersistentNameAssigner::assignBlocks(ScopeWork &work, Region &region) {
+  const ScopeNames *cached = work.cached;
+  auto findCachedID = [&](Block *block) -> std::optional<unsigned> {
+    if (!cached)
+      return std::nullopt;
+    auto it = cached->blockIDs.find(block);
+    if (it == cached->blockIDs.end())
+      return std::nullopt;
+    return it->second;
+  };
+
+  // The next fresh ID of the region. The blocks of a region moved from a
+  // region that is gone keep their IDs, and fresh IDs follow them.
+  std::optional<unsigned> nextBlockID;
+  if (cached) {
+    auto it = cached->nextBlockIDs.find(&region);
+    if (it != cached->nextBlockIDs.end())
+      nextBlockID = it->second;
+  }
+  if (!nextBlockID) {
+    for (Block &block : region)
+      if (std::optional<unsigned> id = findCachedID(&block))
+        nextBlockID = std::max(nextBlockID.value_or(0), *id + 1);
+  }
+  // A region with a single block, the common case, prints it as `^bb0`
+  // without caching it.
+  if (!nextBlockID && region.hasOneBlock())
+    return;
+  unsigned &regionNextBlockID = work.updated.nextBlockIDs[&region];
+  regionNextBlockID = nextBlockID.value_or(0);
+
+  // Blocks named through `OpAsmOpInterface::getAsmBlockNames` keep their
+  // names, and an ID they spell is not available to other blocks.
+  DenseSet<unsigned> usedBlockIDs;
+  SmallVector<Block *> defaultNamed;
+  for (Block &block : region) {
+    const BlockInfo &info = state.blockNames.find(&block)->second;
+    std::optional<unsigned> id = getDefaultBlockID(info.name);
+    if (id && *id == static_cast<unsigned>(info.ordering))
+      defaultNamed.push_back(&block);
+    else if (id)
+      usedBlockIDs.insert(*id);
+  }
+
+  auto setBlockID = [&](Block *block, unsigned id, bool reused) {
+    nameBuffer = "^bb";
+    nameBuffer += llvm::utostr(id);
+    state.blockNames[block].name =
+        nameBuffer.str().copy(state.usedNameAllocator);
+    if (!keepNames || !reused)
+      work.updated.blockIDs[block] = id;
+  };
+  SmallVector<Block *> freshBlocks;
+  for (Block *block : defaultNamed) {
+    std::optional<unsigned> id = findCachedID(block);
+    if (id && usedBlockIDs.insert(*id).second) {
+      setBlockID(block, *id, /*reused=*/true);
+      continue;
+    }
+    freshBlocks.push_back(block);
+  }
+  for (Block *block : freshBlocks) {
+    while (!usedBlockIDs.insert(regionNextBlockID).second)
+      ++regionNextBlockID;
+    setBlockID(block, regionNextBlockID++, /*reused=*/false);
+  }
+}
+
+void PersistentNameAssigner::recordNames(Operation *topLevelOp) {
+  if (keepNames) {
+    // Add the names this print assigned differently to the cached names of
+    // every printed scope. A scope that took over the cached names of another
+    // scope starts from a copy of them, made before the map changes.
+    SmallVector<std::optional<ScopeNames>> takenOver;
+    for (ScopeWork &work : works) {
+      takenOver.emplace_back();
+      if (work.cached && work.cachedScopeOp != work.scopeOp)
+        takenOver.back() = *work.cached;
+    }
+    for (auto [work, names] : llvm::zip_equal(works, takenOver)) {
+      ScopeNames &entry = cache.scopes[work.scopeOp];
+      if (names)
+        entry = std::move(*names);
+      else if (entry.scopeOpName != work.scopeOp->getName())
+        entry = ScopeNames();
+      entry.scopeOpName = work.scopeOp->getName();
+      ScopeNames &updated = work.updated;
+      for (const auto &[value, id] : updated.valueIDs)
+        entry.valueIDs.insert_or_assign(value, id);
+      for (const auto &[op, id] : updated.operationIDs)
+        entry.operationIDs.insert_or_assign(op, id);
+      for (auto &entryTexts : updated.valueNames) {
+        // Drop the names cached for the IR erased from this address, and
+        // replace the name cached for the same request.
+        ScopeNames::CachedText &newText = entryTexts.second.front();
+        SmallVector<ScopeNames::CachedText, 1> &cachedTexts =
+            entry.valueNames[entryTexts.first];
+        llvm::erase_if(cachedTexts, [&](const ScopeNames::CachedText &text) {
+          return text.opName != newText.opName ||
+                 text.requested == newText.requested;
+        });
+        cachedTexts.push_back(std::move(newText));
+      }
+      for (const auto &[block, id] : updated.blockIDs)
+        entry.blockIDs.insert_or_assign(block, id);
+      for (const auto &[region, id] : updated.nextBlockIDs) {
+        unsigned &next = entry.nextBlockIDs[region];
+        next = std::max(next, id);
+      }
+      entry.childScopes.insert_range(work.childScopes);
+      entry.nextValueID = std::max(entry.nextValueID, updated.nextValueID);
+      entry.nextArgumentID =
+          std::max(entry.nextArgumentID, updated.nextArgumentID);
+    }
+  } else {
+    // Otherwise, replace the cached names of every printed scope, which drops
+    // the names of erased values and blocks.
+    for (ScopeWork &work : works) {
+      work.updated.childScopes.insert_range(work.childScopes);
+      cache.scopes[work.scopeOp] = std::move(work.updated);
+    }
+
+    // Erase the scopes that are no longer nested in a printed scope, unless
+    // they moved to another printed scope.
+    for (ScopeWork &work : works)
+      for (Operation *child : work.oldChildScopes)
+        if (!printedScopes.contains(child))
+          cache.eraseScope(child, printedScopes);
+  }
+
+  // Record the printed operation as nested in its enclosing scope, so that
+  // printing that scope erases it once it is gone.
+  if (Operation *parent = topLevelOp->getParentOp()) {
+    Operation *enclosing = getEnclosingScope(parent);
+    ScopeNames &entry = cache.scopes[enclosing];
+    if (entry.scopeOpName != enclosing->getName()) {
+      entry = ScopeNames();
+      entry.scopeOpName = enclosing->getName();
+    }
+    entry.childScopes.insert(topLevelOp);
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -2015,9 +2784,18 @@ namespace detail {
 class AsmStateImpl {
 public:
   explicit AsmStateImpl(Operation *op, const OpPrintingFlags &printerFlags,
-                        AsmState::LocationMap *locationMap)
-      : interfaces(op->getContext()), nameState(op, printerFlags),
-        printerFlags(printerFlags), locationMap(locationMap) {}
+                        AsmState::LocationMap *locationMap,
+                        AsmState::PersistentNameMap *persistentNames,
+                        bool keepPersistentNames)
+      : interfaces(op->getContext()),
+        nameState(op, printerFlags,
+                  /*recordRequestedNames=*/persistentNames != nullptr),
+        printerFlags(printerFlags), locationMap(locationMap) {
+    if (persistentNames)
+      PersistentNameAssigner(nameState, persistentNames->getImpl(),
+                             keepPersistentNames)
+          .run(op);
+  }
   explicit AsmStateImpl(MLIRContext *ctx, const OpPrintingFlags &printerFlags,
                         AsmState::LocationMap *locationMap)
       : interfaces(ctx), printerFlags(printerFlags), locationMap(locationMap) {}
@@ -2153,9 +2931,16 @@ static OpPrintingFlags verifyOpAndAdjustFlags(Operation *op,
 }
 
 AsmState::AsmState(Operation *op, const OpPrintingFlags &printerFlags,
-                   LocationMap *locationMap, FallbackAsmResourceMap *map)
-    : impl(std::make_unique<AsmStateImpl>(
-          op, verifyOpAndAdjustFlags(op, printerFlags), locationMap)) {
+                   LocationMap *locationMap, FallbackAsmResourceMap *map,
+                   PersistentNameMap *persistentNames) {
+  OpPrintingFlags adjustedFlags = verifyOpAndAdjustFlags(op, printerFlags);
+  // A print that falls back to the generic form because the IR failed to
+  // verify prints all values with unique IDs. It keeps the persistent names, so
+  // that the names it gives to avoid conflicts do not replace them.
+  bool fellBackToGeneric = adjustedFlags.shouldPrintGenericOpForm() &&
+                           !printerFlags.shouldPrintGenericOpForm();
+  impl = std::make_unique<AsmStateImpl>(op, adjustedFlags, locationMap,
+                                        persistentNames, fellBackToGeneric);
   if (map)
     attachFallbackResourcePrinter(*map);
 }

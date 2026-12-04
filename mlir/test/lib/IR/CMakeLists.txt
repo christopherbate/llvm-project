@@ -13,6 +13,7 @@ add_mlir_library(MLIRTestIR
   TestInterfaces.cpp
   TestMatchers.cpp
   TestLazyLoading.cpp
+  TestMutateMarkedIR.cpp
   TestOpaqueLoc.cpp
   TestOperationEquals.cpp
   TestPrintDefUse.cpp

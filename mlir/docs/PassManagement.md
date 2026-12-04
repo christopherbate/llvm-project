@@ -1451,6 +1451,59 @@ $ tree /tmp/pipeline_output
 │   │   ├── 1_1_pass4.mlir
 ```
 
+*   `mlir-print-ir-stable-ssa-names`
+    *   Keep the names of SSA values and blocks across the IR dumps of the
+        instrumentation, so a value that survives a pass is printed with the
+        same name before and after it. Erasing or inserting an operation does
+        not renumber the values that follow it, which keeps textual diffs
+        between dumps small.
+    *   Names are kept per naming scope: the printed operation and each
+        operation nested in it that is isolated from above. A name is unique
+        within its scope and distinct from the names of enclosing scopes, so
+        each dump is still valid IR.
+    *   Values and blocks printed for the first time take fresh numbers that
+        only increase, so the first dump can differ from a dump without this
+        option (sibling regions do not reuse numbers), and numbers grow over a
+        long pipeline. A textual name, from a named location with
+        `mlir-use-nameloc-as-prefix` or from `OpAsmOpInterface`, is kept while
+        the requested name is unchanged; when an operation requests a
+        different name, the value takes the new name.
+    *   With `mlir-print-unique-ssa-ids`, the whole dump is a single naming
+        scope. Operations processed in parallel, such as functions, can give
+        the same number to new values; the next dump that contains both
+        renames the value of the later one.
+    *   Names follow printed values, not object identity: an operation created
+        where an erased operation of the same kind was allocated may take the
+        erased operation's names, and values and blocks that a pass moves into
+        another operation keep their names.
+    *   The names are reset each time the pass manager runs.
+    *   Programmatically, pass `printStableSSANames` to `enableIRPrinting` or
+        `enableIRPrintingToFileTree`, or to a custom `IRPrinterConfig`. Other
+        printers can share an `AsmState::PersistentNameMap` across the
+        `AsmState`s they print with.
+
+```shell
+$ mlir-opt foo.mlir -pass-pipeline='builtin.module(func.func(cse))' -mlir-print-ir-before=cse -mlir-print-ir-after=cse -mlir-print-ir-stable-ssa-names
+
+// -----// IR Dump Before CSEPass: cse //----- //
+func.func @simple_constant(%arg0: i32) -> (i32, i32) {
+  %c1_i32 = arith.constant 1 : i32
+  %c1_i32_0 = arith.constant 1 : i32
+  %0 = arith.addi %arg0, %c1_i32 : i32
+  %1 = arith.addi %arg0, %c1_i32_0 : i32
+  %2 = arith.muli %0, %1 : i32
+  return %2, %0 : i32, i32
+}
+
+// -----// IR Dump After CSEPass: cse //----- //
+func.func @simple_constant(%arg0: i32) -> (i32, i32) {
+  %c1_i32 = arith.constant 1 : i32
+  %0 = arith.addi %arg0, %c1_i32 : i32
+  %2 = arith.muli %0, %0 : i32
+  return %2, %0 : i32, i32
+}
+```
+
 *   `mlir-use-nameloc-as-prefix`
     * If your source IR has named locations (`loc("named_location")"`) then passing this flag will use those
       names (`named_location`) to prefix the corresponding SSA identifiers:

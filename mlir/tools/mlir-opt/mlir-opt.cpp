@@ -55,6 +55,7 @@ void registerTestGpuLoweringPasses();
 void registerTestGpuMemoryPromotionPass();
 void registerTestLoopPermutationPass();
 void registerTestMatchers();
+void registerTestMutateMarkedIRPass();
 void registerTestOperationEqualPass();
 void registerTestPreserveUseListOrders();
 void registerTestPrintDefUsePass();
@@ -206,6 +207,7 @@ static void registerTestPasses() {
   registerTestGpuMemoryPromotionPass();
   registerTestLoopPermutationPass();
   registerTestMatchers();
+  registerTestMutateMarkedIRPass();
   registerTestOperationEqualPass();
   registerTestPreserveUseListOrders();
   registerTestPrintDefUsePass();

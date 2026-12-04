@@ -63,6 +63,12 @@ struct PassManagerOptions {
       llvm::cl::desc("When printing the IR before/after a pass, print file "
                      "tree rooted at this directory. Use in conjunction with "
                      "mlir-print-ir-* flags")};
+  llvm::cl::opt<bool> printStableSSANames{
+      "mlir-print-ir-stable-ssa-names",
+      llvm::cl::desc("When printing the IR before/after a pass, keep the "
+                     "names of SSA values and blocks across dumps. Use in "
+                     "conjunction with mlir-print-ir-* flags"),
+      llvm::cl::init(false)};
 
   /// Add an IR printing instrumentation if enabled by any 'print-ir' flags.
   void addPrinterInstrumentation(PassManager &pm);
@@ -128,13 +134,14 @@ void PassManagerOptions::addPrinterInstrumentation(PassManager &pm) {
   if (!printTreeDir.empty()) {
     pm.enableIRPrintingToFileTree(shouldPrintBeforePass, shouldPrintAfterPass,
                                   printModuleScope, printAfterChange,
-                                  printAfterFailure, printTreeDir);
+                                  printAfterFailure, printTreeDir,
+                                  OpPrintingFlags(), printStableSSANames);
     return;
   }
 
   pm.enableIRPrinting(shouldPrintBeforePass, shouldPrintAfterPass,
                       printModuleScope, printAfterChange, printAfterFailure,
-                      llvm::errs());
+                      llvm::errs(), OpPrintingFlags(), printStableSSANames);
 }
 
 void mlir::registerPassManagerCLOptions() {
